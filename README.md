@@ -6,7 +6,7 @@
 
 **支持 Windows 64 位 · Blender 4.5 / 5.2 · 已测试上游 MMD Tools 4.5.14。**
 
-[下载插件 ZIP（v1.1.0）](https://github.com/DmXgDr/mmd-bridge-bake-blender-4.5-5.2/raw/refs/tags/v1.1.0/downloads/mmd_bridge_bake-1.1.0.zip)
+[下载插件 ZIP（v1.0.0）](https://github.com/DmXgDr/mmd-bridge-bake-blender-4.5-5.2/raw/refs/tags/v1.0.0/downloads/mmd_bridge_bake-1.0.0.zip)
 
 ## 安装
 
@@ -36,8 +36,6 @@
 ## 检查更新
 
 在 **N 面板 → MMD → 内置 MMD 桥 · 角色物理** 点「检查更新」。发现新版会自动下载，通过校验后点「安装已下载的更新」即可。插件偏好设置里可以开启「启动 Blender 时检查并下载新版」。
-
-在线更新从 v1.1.0 开始提供。已经安装 v1.0.0 或 v1.0.1 的用户，先从页首下载新版 ZIP，覆盖安装一次。
 
 ## 项目来源
 
