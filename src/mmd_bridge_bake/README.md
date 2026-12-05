@@ -6,7 +6,7 @@
 
 **支持 Windows 64 位 · Blender 4.5 / 5.2 · 已测试上游 MMD Tools 4.5.14。**
 
-[下载插件 ZIP（v1.0.1）](https://github.com/DmXgDr/mmd-bridge-bake-blender-4.5-5.2/releases/download/v1.0.1/mmd_bridge_bake-1.0.1.zip)
+[下载插件 ZIP（v1.0.1）](https://github.com/DmXgDr/mmd-bridge-bake-blender-4.5-5.2/raw/refs/tags/v1.0.1/downloads/mmd_bridge_bake-1.0.1.zip)
 
 ## 安装
 
