@@ -1,0 +1,15 @@
+schema_version = "1.0.0"
+id = "mmd_bridge_bake"
+version = "1.0.1"
+name = "MMD 桥物理烘焙"
+tagline = "使用 MMD 9.32 烘焙角色物理，并用上游 MMD Tools 导入 VMD"
+maintainer = "rintrint/晓光忆时"
+type = "add-on"
+blender_version_min = "4.5.0"
+platforms = ["windows-x64"]
+tags = ["Animation", "Physics", "Import-Export"]
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "读取角色模型和动作，生成并导入烘焙后的 VMD"
+

@@ -1,0 +1,4 @@
+/verify/
+/dist/
+__pycache__/
+*.py[cod]
