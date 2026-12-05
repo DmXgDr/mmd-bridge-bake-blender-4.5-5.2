@@ -5,7 +5,7 @@ from pathlib import Path
 import bpy
 from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
-from . import compat, jobs
+from . import compat, jobs, update_ui
 
 
 class MMDBridgeSettings(bpy.types.PropertyGroup):
@@ -76,6 +76,11 @@ class MMD_BRIDGE_PT_Bake(bpy.types.Panel):
     bl_region_type = "UI"
 
     def draw(self, context):
+        layout = self.layout
+        self.draw_bake(context)
+        update_ui.draw(layout)
+
+    def draw_bake(self, context):
         layout = self.layout
         if not _hooks:
             layout.label(text="请先启用上游 MMD Tools", icon="INFO")
@@ -205,7 +210,9 @@ def leave_file(_):
     jobs.abandon()
 
 
-classes = (MMDBridgeSettings, MMD_BRIDGE_OT_Bake, MMD_BRIDGE_OT_Cancel, MMD_BRIDGE_PT_Bake)
+classes = (MMDBridgeSettings, MMD_BRIDGE_OT_Bake, MMD_BRIDGE_OT_Cancel,
+           update_ui.MMD_BRIDGE_OT_CheckUpdate, update_ui.MMD_BRIDGE_OT_InstallUpdate,
+           update_ui.MMD_BRIDGE_Preferences, MMD_BRIDGE_PT_Bake)
 
 
 def register():
@@ -215,9 +222,11 @@ def register():
     bpy.app.handlers.load_pre.append(leave_file)
     sync()
     bpy.app.timers.register(sync, first_interval=1.0, persistent=True)
+    bpy.app.timers.register(update_ui.on_start, first_interval=3.0, persistent=True)
 
 
 def unregister():
+    update_ui.shutdown()
     jobs.abandon()
     for callback in (jobs.poll, sync):
         if bpy.app.timers.is_registered(callback):
