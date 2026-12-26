@@ -5,7 +5,13 @@ from pathlib import Path
 import bpy
 from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
-from . import compat, jobs, update_ui
+from . import diagnostics
+try:
+    from . import compat, jobs, update_ui, error_report
+except Exception as exc:
+    location=diagnostics.record('加载扩展组件',exc,group='setup')
+    if location:raise RuntimeError('扩展加载失败，错误日志：'+str(location)) from exc
+    raise
 
 
 class MMDBridgeSettings(bpy.types.PropertyGroup):
@@ -77,6 +83,7 @@ class MMD_BRIDGE_PT_Bake(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
+        diagnostics.draw(layout)
         self.draw_bake(context)
         update_ui.draw(layout)
 
@@ -183,6 +190,8 @@ def motion_import(original):
         try:
             jobs.begin(context, root, os.path.abspath(paths[0]), jobs.import_args(op))
         except Exception as exc:
+            if not getattr(exc,'_mmd_reported',False):
+                diagnostics.record('从 VMD 启动独立桥',exc)
             op.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
         return {"FINISHED"}
@@ -210,12 +219,22 @@ def leave_file(_):
     jobs.abandon()
 
 
-classes = (MMDBridgeSettings, MMD_BRIDGE_OT_Bake, MMD_BRIDGE_OT_Cancel,
+classes = (error_report.MMD_BRIDGE_OT_ExportLog, error_report.MMD_BRIDGE_OT_DismissLog, MMDBridgeSettings, MMD_BRIDGE_OT_Bake, MMD_BRIDGE_OT_Cancel,
            update_ui.MMD_BRIDGE_OT_CheckUpdate, update_ui.MMD_BRIDGE_OT_InstallUpdate,
            update_ui.MMD_BRIDGE_Preferences, MMD_BRIDGE_PT_Bake)
 
 
 def register():
+    try:
+        _register_all()
+    except Exception as exc:
+        location=diagnostics.record('启用插件',exc,group='setup')
+        if location:raise RuntimeError('插件启用失败，错误日志：'+str(location)) from exc
+        raise
+    diagnostics.clear('setup')
+
+
+def _register_all():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Object.mmd_bridge_bake = PointerProperty(type=MMDBridgeSettings)

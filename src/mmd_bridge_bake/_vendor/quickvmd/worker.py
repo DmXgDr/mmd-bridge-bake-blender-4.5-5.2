@@ -1,5 +1,6 @@
 """Drive only the private MMD instance on its own non-interactive desktop."""
 import ctypes as c
+import contextlib
 from ctypes import wintypes as w
 import json
 import hashlib
@@ -145,16 +146,48 @@ class NativeExit(RuntimeError):
     """The job's own MMD process exited before publishing its result."""
 
 
+def composed_session():
+    """Only prefer the tested hidden-window path on a composed local desktop.
+    This is a startup hint. The per-process window still has to prove that it
+    is cloaked before ShowWindow; otherwise launch tries the other backend.
+    """
+    try:
+        if sys.getwindowsversion().build < 17763:
+            return False
+        metric=api(user,'GetSystemMetrics',c.c_int,c.c_int)
+        if metric(0x1000):  # SM_REMOTESESSION
+            return False
+        composed=w.BOOL()
+        query=api(c.WinDLL('dwmapi',winmode=0x800),'DwmIsCompositionEnabled',w.LONG,c.POINTER(w.BOOL))
+        return query(c.byref(composed))==0 and bool(composed.value)
+    except (AttributeError,OSError,ValueError):
+        return False
+
+
 class Host:
     def __init__(self, job, parent):
         self.job = job
         self.parent = checked(open_process(0x100000, False, parent))
+        self.parent_pid = parent
+        self.request_pipe = self.parked = None
+        self.warm_hit = False
         self.desktop = self.group = None
         self.process = Process()
         self.original = thread_desktop(thread_id())
         self.phase = ''
         self.retrying = False
+        self.prefer_compat = False
+        self.capture_path = 3
+        self.capture_stats = {}
+        self.last_progress = None
         self.recording_status = ''
+
+    def check_cancel(self):
+        if wait_process(self.parent,0)==0:
+            (self.job/'abandoned').touch()
+            raise InterruptedError('Blender 已关闭')
+        if (self.job/'cancel').exists() or (self.job/'abandoned').exists():
+            raise InterruptedError('已取消烘焙')
 
     def status(self, text, **details):
         self.phase = text
@@ -198,6 +231,7 @@ class Host:
             raise c.WinError(c.get_last_error())
 
     def stop_process(self):
+        self.parked = None
         if self.process.process:
             terminate(self.process.process, 0)
             wait_process(self.process.process, 5000)
@@ -214,7 +248,9 @@ class Host:
         try:
             self.stop_process()
         finally:
-            close(self.parent)
+            if self.parent:
+                close(self.parent)
+                self.parent = None
 
     def windows(self, cls=None, visible=True):
         result = []
@@ -228,11 +264,13 @@ class Host:
     def wait(self, predicate, seconds=60):
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            if wait_process(self.parent, 0) == 0:
-                (self.job/'abandoned').touch()
-                raise InterruptedError('Blender 已关闭')
-            if (self.job / 'cancel').exists():
-                raise InterruptedError('已取消烘焙')
+            if self.request_pipe is not None:
+                queued=self.request_pipe.check()
+                if queued and (queued/'cancel').exists():
+                    raise InterruptedError('已取消烘焙')
+            self.check_cancel()
+            if self.last_progress is not None and time.monotonic()-self.last_progress>120:
+                raise TimeoutError('后台 MMD 超过两分钟没有产生新帧')
             if wait_process(self.process.process, 0) == 0:
                 code = w.DWORD()
                 exit_code(self.process.process, c.byref(code))
@@ -250,12 +288,16 @@ class Host:
                 value = None
             if value:
                 return value
-            time.sleep(.08)
+            # React promptly to startup and import dialogs. Keep normal capture
+            # polling light; do not spin during a long model load.
+            time.sleep(.02 if self.last_progress is None and deadline-time.monotonic()>seconds-2 else .08)
         raise TimeoutError(self.phase + '超时')
 
     def load_file(self, path, ready):
         # Use the same Unicode file-drop entry point as dragging onto MMD.
         payload = struct.pack('<IiiII', 20, 0, 0, 0, 1) + (str(path)+'\0\0').encode('utf-16-le')
+        # Completed after the native Unicode drop handler returns, not upon posting.
+        before=send(self.main,0x843e,3)
         blob = checked(alloc(0x42, len(payload)))
         try:
             address = checked(lock(blob))
@@ -265,9 +307,6 @@ class Host:
         except Exception:
             free(blob)
             raise
-        # A freshly launched MMD selects the character only after loading it.
-        # The VMD drop has no equivalent selection signal.
-        settle = time.monotonic() + (.6 if ready is None else 0)
         def confirm():
             for dlg in self.windows('#32770'):
                 title = read(dlg)
@@ -278,7 +317,7 @@ class Host:
                 if button and is_enabled(button):
                     post(button, 0xf5, 0, 0)
                 return False
-            return time.monotonic() >= settle and is_enabled(self.main) and (ready is None or ready())
+            return is_enabled(self.main) and send(self.main,0x843e,3)!=before and (ready is None or ready())
         self.wait(confirm, 180)
 
     def main_window(self):
@@ -292,7 +331,14 @@ class Host:
 
     def launch(self, runtime):
         errors = []
-        for private, mode in ((True, '独立桌面'), (False, '兼容模式')):
+        modes = ((True, '独立桌面'), (False, '兼容模式'))
+        # Avoid a failed device creation on a second desktop for the common local case.
+        # Still try the other mode if the first cannot initialize or stay hidden.
+        prefer_hidden = self.prefer_compat or composed_session()
+        if prefer_hidden:
+            modes = modes[::-1]
+        d3d_failed = False
+        for private, mode in modes:
             try:
                 self.status('启动后台 MMD（%s）' % mode, startup=True)
                 self.start(runtime, private)
@@ -310,10 +356,13 @@ class Host:
                 # first ShowWindow. Wait for them only once it is cloaked.
                 self.status('等待 MMD 操作面板（%s）' % mode, startup=True)
                 self.wait(lambda: self.main_window() and item(self.main, 435), 30)
+                self.prefer_compat = not private and (prefer_hidden or d3d_failed)
                 return
             except InterruptedError:
                 raise
             except (OSError, RuntimeError) as error:
+                if private and 'Direct3D::Init CreateDevice Failed!' in str(error):
+                    d3d_failed = True
                 errors.append('%s：%s' % (mode, error))
                 print(errors[-1], flush=True)
                 if self.process.pid:
@@ -339,15 +388,55 @@ class Host:
                     return h, edits
         dlg, fields = self.wait(size_dialog)
         for field in fields:
-            edit(field, 32)
+            edit(field, 8 if self.capture_path==3 else 32)
         checked(post(item(dlg, 1), 0xf5, 0, 0))
         self.wait(lambda: not is_window(dlg))
 
-    def bake(self, runtime, model, motion, tail, rate):
-        self.recording_status = ''
+    def prepare(self,runtime,model):
         self.launch(runtime)
+        self.wait(lambda: send(self.main,0x843e)==0x5142,12)
+        if send(self.main,0x843e,4,self.capture_path)!=1:
+            raise RuntimeError('后台 MMD 桥版本不匹配')
+        if send(self.main,0x843e,1)!=1:
+            raise RuntimeError('无法暂停 MMD 物理，已停止烘焙')
         self.status('载入模型')
-        self.load_file(model, lambda: send(item(self.main, 436), 0x147) == 1)
+        self.load_file(model, lambda: send(item(self.main,436),0x147)==1)
+
+    def accept(self,model):
+        if not self.parked or model.name!='physics.pmx':
+            return False
+        try:
+            with model.open('rb') as stream:
+                if digest_stream(stream)!=self.prepared_hash:
+                    return False
+            # The private file is also opened by QuickVMD during export. Check
+            # both copies rather than trusting only the preloader's old digest.
+            with (self.parked/'UserFile/Model/physics.pmx').open('rb') as stream:
+                if digest_stream(stream)!=self.prepared_hash:
+                    return False
+            if wait_process(self.process.process,0)!=258:
+                return False
+            owner=w.DWORD()
+            window_pid(self.main,c.byref(owner))
+            if not (owner.value==self.process.pid and is_window(self.main) and is_enabled(self.main) and
+                    send(self.main,0x843e,2,0)==1 and send(item(self.main,436),0x147)==1 and
+                    send(item(self.main,436),0x146)==2 and send(self.main,0x843e,3)==1):
+                return False
+            if any((self.parked/'out').glob('*.vmd')):
+                return False
+            return True
+        except OSError:
+            return False
+
+    def bake(self, runtime, model, motion, tail, rate):
+        self.check_cancel()
+        self.recording_status = ''
+        self.warm_hit = self.parked==runtime
+        if not self.warm_hit:
+            self.prepare(runtime,model)
+        else:
+            self.parked=None
+            self.status('已准备好原模型')
         self.status('载入 VMD 动作')
         self.load_file(motion, None)
         self.status('准备烘焙')
@@ -355,13 +444,14 @@ class Host:
         def capture_size():
             label = item(panel, 23422)
             return read(label).split()[-3:] if label else []
-        if capture_size() != ['32', '×', '32']:
+        side = '8' if self.capture_path==3 else '32'
+        if capture_size() != [side,'×',side]:
             checked(post(panel, 0x10, 0, 0))
             self.wait(lambda: not is_window(panel))
             self.set_capture_size()
             panel = self.open_panel()
             effective = capture_size()
-            if len(effective) == 3 and effective[1] == '×' and effective != ['32', '×', '32']:
+            if effective != [side,'×',side]:
                 raise ValueError('后台 MMD 没有接受临时 AVI 尺寸')
         # Verify the controls the bridge will actually use, including defaults
         # carried by older bundled INIs.
@@ -375,12 +465,24 @@ class Host:
         self.status('烘焙第 0–%d 帧' % (last + tail))
         self.wait(lambda: is_enabled(item(panel, 1)))
         checked(post(item(panel, 1), 0xf5, 0, 0))
+        self.last_progress=time.monotonic()
+        next_query, observed = 0., 0
         def completed():
+            nonlocal next_query, observed
             # QuickVMD validates each staged VMD, then publishes it into the
             # private out directory with a non-replacing atomic rename.
             result = next((runtime / 'out').glob('*.vmd'), None)
             if result:
                 return result
+            now=time.monotonic()
+            if now>=next_query:
+                next_query=now+0.6
+                ticks=send(self.main,0x843e,5,0)
+                if ticks>observed:
+                    self.last_progress=now
+                    observed=ticks
+                if send(self.main,0x843e,6):
+                    raise RuntimeError('后台无法导出 VMD，请检查模型骨骼名称和临时目录')
             status = read(item(panel, 23413))
             if status and status != self.recording_status:
                 self.recording_status = status
@@ -393,6 +495,21 @@ class Host:
             result = next((runtime/'out').glob('*.vmd'),None)
             if not result:
                 raise
+        finally:
+            self.last_progress=None
+        self.check_cancel()
+        stats={'mode': self.capture_path, 'expected':(last+tail+1)*rate//30}
+        try:
+            # Counters are for diagnostics. Native delivery already checked the
+            # entire sample sequence and validated the closed VMD.
+            for j,name in enumerate(('ticks','direct','readbacks','black','stretches','draws','begins','clears',
+                                     'width','height','format','no_stretch')):
+                stats[name]=send(self.main,0x843e,5,j)
+            stats['early_presents']=send(self.main,0x843e,5,17)
+        except OSError:
+            pass
+        self.capture_stats=stats
+        print('QuickVMD capture:',stats,flush=True)
         return result, last+tail
 
 
@@ -427,7 +544,7 @@ def model_header(path):
         return name.ljust(20, b'\0')
 
 
-def publish(write_vmd, model, motion, fallback):
+def publish(write_vmd, model, motion, fallback, check=None):
     stem = model.stem + motion.parent.name
     for folder in dict.fromkeys((motion.parent, Path(fallback))):
         staging = None
@@ -437,6 +554,7 @@ def publish(write_vmd, model, motion, fallback):
                 write_vmd(stream)
             index = 0
             while True:
+                if check:check()  # cancellation boundary immediately before the atomic commit
                 suffix = (' (%d)' % index) if index else ''
                 path = folder / (stem[:200] + suffix + '.vmd')
                 try:
@@ -499,7 +617,7 @@ def bounded_properties(props, last, has_bones):
 
 
 def finalize(output, source, model, motion, result, fallback, source_rate=30, output_rate=30, last=None,
-             preroll=0, header_name=None, checksum=None):
+             preroll=0, header_name=None, checksum=None, check=None):
     raw = output.read_bytes()
     header = raw[:30] + (model_header(model) if header_name is None else header_name)
     blocks, props = timing.trimmed_tracks(raw, preroll * output_rate // 30)
@@ -521,11 +639,14 @@ def finalize(output, source, model, motion, result, fallback, source_rate=30, ou
         for part in parts:
             checksum.update(part)
     def write_vmd(stream):
+        if check:check()
         stream.writelines(parts)
+        if check:check()
     if fallback:
         # Stage on the destination volume. A full-size VMD only needs one write,
         # even when the worker's temporary directory lives on a different drive.
-        return publish(write_vmd, model, motion, fallback)
+        print('保存 VMD',flush=True)
+        return publish(write_vmd, model, motion, fallback, check)
     with result.open('xb') as stream:
         write_vmd(stream)
     return result
@@ -590,29 +711,52 @@ def capture_model(source, full):
     return reduced
 
 
-def record_model(host, runtime, model, motion, tail, rate):
-    try:
-        result, last = host.bake(runtime, model, motion, tail, rate)
-    except NativeExit as error:
-        if (host.job/'cancel').exists() or wait_process(host.parent, 0) == 0:
-            raise InterruptedError('已取消烘焙') from error
-        print('Restarting MMD with the same staged model:', model.name, error, flush=True)
-        host.retrying = True
-        host.stop_process()
-        (runtime/'out').rename(runtime/'out-interrupted')
-        (runtime/'out').mkdir()
-        result, last = host.bake(runtime, model, motion, tail, rate)
+def verified_capture(host, runtime, model, motion, tail, rate):
+    result,last=host.bake(runtime,model,motion,tail,rate)
     with result.open('rb') as stream:
-        stream.seek(50)
-        count = stream.read(4)
-    if len(count) != 4:
-        raise ValueError('后台 MMD 导出的 VMD 不完整')
-    if not int.from_bytes(count, 'little'):
+        header=stream.read(54)
+    if len(header)!=54 or not header.startswith(b'Vocaloid Motion Data 0002'):
+        raise ValueError('后台 MMD 导出的 VMD 文件头不完整')
+    count=struct.unpack_from('<I',header,50)[0]
+    if result.stat().st_size<54+111*count+4:
+        raise ValueError('后台 MMD 导出的骨骼数据不完整')
+    if not count:
         with motion.open('rb') as stream:
             stream.seek(50)
-            if int.from_bytes(stream.read(4), 'little'):
+            if int.from_bytes(stream.read(4),'little'):
                 raise ValueError('后台 MMD 导出的 VMD 没有骨骼关键帧')
-    return result, last
+    stats=host.capture_stats
+    if stats.get('mode')==3 and 'direct' in stats and stats['direct']!=stats['expected']:
+        raise ValueError('后台 MMD 采样帧数不完整')
+    return result,last
+
+
+def record_model(host, runtime, model, motion, tail, rate):
+    try:
+        return verified_capture(host,runtime,model,motion,tail,rate)
+    except InterruptedError:
+        raise
+    except (RuntimeError, OSError, ValueError) as error:
+        host.check_cancel()
+        # Never retry an ordinary bad input before the MMD process even starts.
+        if not host.process.pid or host.retrying or host.capture_path==0:
+            raise
+        print('QuickVMD: fallback to normal recording:',type(error).__name__,error,flush=True)
+    # Retry once, in a clean instance. No partially written AVI or VMD, stale
+    # UI state, or physics results from the first attempt are accepted.
+    host.retrying=True
+    host.last_progress=None
+    host.capture_path=0
+    host.capture_stats={}
+    host.stop_process()
+    host.check_cancel()
+    host.status('正在使用兼容方式重新烘焙')
+    retry=host.job/'retry'
+    fresh=retry/'UserFile/Model'/model.name
+    stage_host(retry,tail,32)
+    shutil.copyfile(model,fresh)
+    host.check_cancel()
+    return verified_capture(host,retry,fresh,motion,tail,rate)
 
 
 def cache_motion(source, directory):
@@ -634,16 +778,19 @@ def cache_motion(source, directory):
     return str(path)
 
 
-def stage_runtime(archive, runtime):
+def stage_runtime(archive, runtime, side=8):
     # This is a fresh embedded Python per bake. Its standard library is
     # importable from python312.zip, without hundreds of transient .py files.
     runtime.mkdir(exist_ok=True)
-    with ZipFile(runtime / 'python312.zip', 'w') as stdlib:
-        for info in archive.infolist():
-            if info.filename.startswith('Lib/') and info.filename.endswith('.py'):
-                stdlib.writestr(info.filename[4:], archive.read(info))
-            else:
-                archive.extract(info, runtime)
+    if 'python312.zip' in archive.namelist():
+        archive.extractall(runtime)
+    else:  # A preceding build or a source checkout with a loose Lib directory.
+        with ZipFile(runtime / 'python312.zip', 'w') as stdlib:
+            for info in archive.infolist():
+                if info.filename.startswith('Lib/') and info.filename.endswith('.py'):
+                    stdlib.writestr(info.filename[4:], archive.read(info))
+                else:
+                    archive.extract(info, runtime)
     # In the bundled MMD 9.32 settings these two lines are the project
     # render dimensions. Unrecognized layouts use the panel dialog fallback.
     settings = runtime / 'Data/mmconfig.ini'
@@ -651,7 +798,7 @@ def stage_runtime(archive, runtime):
         lines = settings.read_bytes().splitlines(keepends=True)
         if [line.strip() for line in lines[:7]] == [b'0', b'0', b'1920', b'1080', b'1', b'640', b'360']:
             for index in (5, 6):
-                lines[index] = b'32' + lines[index][len(lines[index].rstrip(b'\r\n')):]
+                lines[index] = str(side).encode('ascii') + lines[index][len(lines[index].rstrip(b'\r\n')):]
             settings.write_bytes(b''.join(lines))
 
 
@@ -666,8 +813,10 @@ class PreviousBakeUnavailable(Exception):
     pass
 
 
-def reuse_bake(previous, key, model, motion, fallback, job):
-    if not previous or previous['key'] != key:
+def reuse_bake(previous, key, model, motion, fallback, job, check=None):
+    if (not isinstance(previous,dict) or previous.get('key')!=key or
+            not isinstance(previous.get('path'),str) or not isinstance(previous.get('digest'),str)
+            or type(previous.get('end')) is not int or previous['end']<0):
         return None
     def copy_verified(destination):
         try:
@@ -683,6 +832,7 @@ def reuse_bake(previous, key, model, motion, fallback, job):
                     raise PreviousBakeUnavailable from error
                 if not chunk:
                     break
+                if check:check()
                 digest.update(chunk)
                 destination.write(chunk)
         if digest.hexdigest() != previous['digest']:
@@ -690,12 +840,12 @@ def reuse_bake(previous, key, model, motion, fallback, job):
         if (job / 'cancel').exists():
             raise InterruptedError('已取消烘焙')
     try:
-        return publish(copy_verified, model, motion, fallback)
+        return publish(copy_verified, model, motion, fallback, check)
     except PreviousBakeUnavailable:
         return None
 
 
-def run(job):
+def run(job, prepared=None):
     config = json.loads((job / 'request.json').read_text('utf-8'))
     # Keep dialogs for missing media or an abnormal host exit off the desktop.
     set_error_mode = api(kernel, 'SetErrorMode', w.UINT, w.UINT)
@@ -705,10 +855,15 @@ def run(job):
     temporary = job / 'temp'
     temporary.mkdir()
     os.environ['TMP'] = os.environ['TEMP'] = str(temporary)
-    host = Host(job, config['parent'])
+    host = prepared or Host(job,config['parent'])
+    if host.parent_pid!=config['parent']:
+        raise ValueError('烘焙请求来自其他工程')
+    if not host.parked:
+        host.prefer_compat=config.get('prefer_compat') is True
     delivered = False
     clean_exit = True
     try:
+        host.check_cancel()
         host.status('准备 MMDBridge')
         (runtime / 'UserFile/Model').mkdir(parents=True)
         # Mode 1 preserves group/bone morphs; original controls can be copied
@@ -718,7 +873,10 @@ def run(job):
         if config.get('edit'):
             host.status('正在将 Blender 中的角色动作导出为 VMD')
             blender_helper(job,config,host,'prepare_motion.py',job)
+        host.check_cancel()
+        print('校验动作',flush=True)
         source = Path(config.get('input',motion)).read_bytes()
+        original_size=len(source)
         if config.get('edit'):
             settings = config['edit']
             end = json.loads((job/'snapshot-end.json').read_text('utf-8'))/2
@@ -741,6 +899,7 @@ def run(job):
         addon_path = str(Path(__file__).resolve().parents[2])
         if addon_path not in sys.path:
             sys.path.insert(0, addon_path)
+        print('准备原模型',flush=True)
         staged_model = prepare_model(model, runtime, job, config, host)
         print('Capture PMX:', staged_model.name, flush=True)
         header_name = model_header(model)
@@ -756,23 +915,25 @@ def run(job):
         if reusable:
             with staged_model.open('rb') as stream:
                 model_hash = digest_stream(stream)
-            key = [model_hash, header_name.hex(), hashlib.sha256(source).hexdigest(),
+            key = ['stable-avi-v1',model_hash, header_name.hex(), hashlib.sha256(source).hexdigest(),
                    source_rate, rate, preroll, config['tail']]
             previous = config.get('previous_bake')
-            published = reuse_bake(previous, key, model, motion, config['fallback'], job)
+            published = reuse_bake(previous, key, model, motion, config['fallback'], job, host.check_cancel)
             if published:
                 last_native = previous['end']
                 last_bake = dict(previous, path=str(published))
         reused = published is not None
         if not reused:
-            with ZipFile(Path(__file__).with_name('runtime.zip')) as archive:
-                stage_runtime(archive, runtime)
-            for name in ('Motion','Accessory','Pose','Wave'):
-                (runtime / 'UserFile' / name).mkdir(exist_ok=True)
-            (runtime / 'out').mkdir(exist_ok=True)
-            ini = runtime / 'mmdbridge_settings' / 'MikuMikuDance_CHS.exe.ini'
-            with ini.open('ab') as f:
-                f.write(('\r\n[QuickVMD]\r\nUseMotionFolder=0\r\nTailFrames=%d\r\n' % config['tail']).encode('ascii'))
+            if (job/'cancel').exists() or wait_process(host.parent,0)==0:
+                raise InterruptedError('已取消烘焙')
+            if host.accept(staged_model):
+                actual_runtime=host.parked
+                actual_model=actual_runtime/'UserFile/Model/physics.pmx'
+            else:
+                if host.process.pid:
+                    host.stop_process()
+                actual_runtime,actual_model=runtime,staged_model
+                stage_host(runtime,config['tail'])
             native = timing.native_input(source,source_rate)
             if preroll:
                 native = timing.with_preroll(native, preroll)
@@ -781,21 +942,28 @@ def run(job):
                 stream.write(native[:30] + model_header(staged_model))
                 stream.write(memoryview(native)[50:])
             del native
-            output, last_native = record_model(host, runtime, staged_model, snapshot, config['tail'], rate)
+            # finalize() restores the original morphs. The temporary VMD need not duplicate them.
+            os.environ['MMD_TOOLS_RESTORE_SOURCE_MORPHS'] = '1'
+            output, last_native = record_model(host, actual_runtime, actual_model, snapshot, config['tail'], rate)
             if last_native - config['tail'] < preroll:
                 raise ValueError('MMD 未读到完整的预热动作')
             last_native -= preroll
             if (job / 'cancel').exists():
                 raise InterruptedError('已取消烘焙')
             checksum = hashlib.sha256() if reusable else None
+            print('处理烘焙结果',flush=True)
             published = finalize(output, source, model, motion, job / 'result.vmd', config.get('fallback'),
-                                 source_rate, rate, last_native*rate//30, preroll, header_name, checksum)
+                                 source_rate, rate, last_native*rate//30, preroll, header_name, checksum, check=host.check_cancel)
             if reusable:
-                last_bake = dict(key=key, digest=checksum.hexdigest(), path=str(published), end=last_native)
+                last_bake = dict(key=key, digest=checksum.hexdigest(), path=str(published), end=last_native, input_size=original_size)
         write_state(job, message='已复用上次的物理烘焙' if reused else '烘焙完成', done=True,
+                    prefer_compat=host.prefer_compat, prepared_model=host.warm_hit,
+                    capture=host.capture_stats, recovered=host.retrying,
                     output=str(published), end=last_native, cache=cache, credit=credit,
                     cut_source=cut_source, file_bake=last_bake, reused=reused)
         delivered = True
+        if config.get('allow_preload') and not reused and not host.retrying:
+            remember_model(job,staged_model,host.prefer_compat)
     finally:
         try:
             host.close()
@@ -808,19 +976,137 @@ def run(job):
             clean_exit = False
         finally:
             shutil.rmtree(runtime, ignore_errors=True)
+            shutil.rmtree(job/'retry',ignore_errors=True)
             shutil.rmtree(temporary, ignore_errors=True)
     return clean_exit
 
 
-if __name__ == '__main__':
-    folder = Path(sys.argv[1])
+def stage_host(runtime,tail,side=8):
+    with ZipFile(Path(__file__).with_name('runtime.zip')) as archive:
+        stage_runtime(archive, runtime, side)
+    for name in ('Model','Motion','Accessory','Pose','Wave'):
+        (runtime/'UserFile'/name).mkdir(parents=True,exist_ok=True)
+    (runtime/'out').mkdir(exist_ok=True)
+    ini = runtime/'mmdbridge_settings'/'MikuMikuDance_CHS.exe.ini'
+    with ini.open('ab') as f:
+        f.write(('\r\n[QuickVMD]\r\nUseMotionFolder=0\r\nCloseAfterSuccess=0\r\nTailFrames=%d\r\n'%tail).encode('ascii'))
+    os.environ['MMD_TOOLS_RESTORE_SOURCE_MORPHS'] = '1'
+
+
+def remember_model(job, staged, compat):
+    # A single, disposable, physics-only prediction for this exact Blender process.
+    if staged.name != 'physics.pmx' or (job/'cancel').exists():
+        return
     try:
-        if not run(folder):
-            sys.exit(1)
+        if staged.stat().st_size > 64*1024*1024:
+            return
+        partial=job/'next.partial'
+        shutil.copyfile(staged, partial)
+        if compat:
+            (job/'compat').touch()
+        partial.replace(job/'next.pmx')
+    except OSError:
+        pass
+
+
+class RequestPipe:
+    """One folder via the Blender parent's anonymous stdin pipe. Not addressable by other sessions."""
+    def __init__(self,root,parent):
+        self.handle=msvcrt.get_osfhandle(sys.stdin.fileno())
+        self.peek=api(kernel,'PeekNamedPipe',w.BOOL,handle,ptr,w.DWORD,ptr,c.POINTER(w.DWORD),ptr)
+        self.root,self.parent=root,parent
+        self.start=time.monotonic()
+        self.job=None
+
+    def check(self):
+        if self.job is not None:
+            return self.job
+        available=w.DWORD()
+        if not self.peek(self.handle,None,0,None,c.byref(available),None):
+            raise InterruptedError('工程已关闭')
+        if available.value:
+            data=sys.stdin.buffer.readline(3073)
+            if not data.endswith(b'\n') or len(data)>3072:
+                raise InterruptedError('无效的后台请求')
+            path=Path(data[:-1].decode('utf-8'))
+            if (not path.is_absolute() or path.parent.resolve()!=self.root.parent.resolve() or
+                    not path.name.startswith('mmdtools-bridge-') or not (path/'request.json').is_file() or
+                    path.resolve().parent!=self.root.parent.resolve()):
+                raise InterruptedError('无效的烘焙目录')
+            self.job=path
+            return path
+        if time.monotonic()-self.start >= 60:
+            raise InterruptedError('预备时间已结束')
+        return None
+
+
+def standby(root,parent,compat):
+    if (not root.name.startswith('mmdtools-next-') or not root.is_absolute() or
+            root.resolve()!=root.parent.resolve()/root.name or not (root/'physics.pmx').is_file()):
+        raise ValueError('Invalid spare directory')
+    pipe=RequestPipe(root,parent)
+    host=None
+    job=None
+    try:
+        setmode=api(kernel,'SetErrorMode',w.UINT,w.UINT)
+        setmode(setmode(0)|0x8003)
+        os.environ['TMP']=os.environ['TEMP']=str(root/'temp')
+        (root/'temp').mkdir()
+        runtime=root/'runtime'
+        model=runtime/'UserFile/Model/physics.pmx'
+        host=Host(root,parent)
+        host.prefer_compat=compat
+        host.request_pipe=pipe
+        try:
+            pipe.check()
+            stage_host(runtime,0)
+            (root/'physics.pmx').replace(model)
+            with model.open('rb') as stream:
+                host.prepared_hash=digest_stream(stream)
+            host.prepare(runtime,model)
+            if send(host.main,0x843e,2,1)!=1:
+                raise RuntimeError('无法暂停预览')
+            host.parked=runtime
+            (root/'ready').touch()
+        except InterruptedError:
+            if not pipe.job:
+                return 0
+            host.stop_process()
+        except Exception:
+            # A speculative startup failure must not abort the next real bake.
+            host.stop_process()
+            (root/'unavailable').touch()
+        while True:
+            if wait_process(host.parent,0)==0:
+                return 0
+            job=pipe.check()
+            if job:break
+            time.sleep(.07)
+        host.request_pipe=None
+        host.job=job
+        with (job/'worker.log').open('a',encoding='utf-8') as log, contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+            return dispatch(job,host)
+    except InterruptedError:
+        return 0
+    finally:
+        if host:host.close()
+        shutil.rmtree(root,ignore_errors=True)
+
+
+def dispatch(folder, prepared=None):
+    try:
+        return 0 if run(folder,prepared) else 1
     except Exception as error:
         traceback.print_exc()
-        write_state(folder, message=str(error), error=True)
-        sys.exit(1)
+        if folder.is_dir():
+            write_state(folder, message=str(error), error=True)
+        return 1
     finally:
-        if (folder / 'abandoned').exists() and folder.name.startswith('mmdtools-bridge-'):
-            shutil.rmtree(folder, ignore_errors=True)
+        if (folder/'abandoned').exists() and folder.name.startswith('mmdtools-bridge-'):
+            shutil.rmtree(folder,ignore_errors=True)
+
+
+if __name__=='__main__':
+    if sys.argv[1]=='--next':
+        sys.exit(standby(Path(sys.argv[2]),int(sys.argv[3]),sys.argv[4]=='1'))
+    sys.exit(dispatch(Path(sys.argv[1])))

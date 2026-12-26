@@ -7,19 +7,22 @@ import math
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
+import time
 
 import bpy
-from . import compat
+from . import compat, diagnostics as diag
+from ._vendor.quickvmd.standby import Standby
 from .core.vmd import bridge_timing as timing
 
+_standby = Standby()
 active = None
 loading = False
 message = ""
 last_output = ""
 last_cache = {}
+_prefer_compat = False  # Session-only, not a user preference.
 
 
 def root_for(obj):
@@ -146,6 +149,17 @@ def check_bones(path, root, options):
 
 
 def begin(context, root, source, options):
+    global message
+    try:
+        return _begin(context, root, source, options)
+    except Exception as exc:
+        if not active:
+            message = ""
+        if not getattr(exc,'_mmd_reported',False):
+            diag.record('检查角色、动作和桥运行包',exc)
+        raise
+
+def _begin(context, root, source, options):
     global active, message
     if active:
         raise ValueError("已有烘焙任务正在进行")
@@ -166,9 +180,11 @@ def begin(context, root, source, options):
         motion = Path(fallback) / "当前动作.vmd"
     worker = Path(__file__).parent / "_vendor/quickvmd/worker.py"
     python = Path(sys.prefix) / "bin/python.exe"
-    if not python.is_file() or not worker.with_name("runtime.zip").is_file():
+    if not python.is_file() or not worker.is_file() or not worker.with_name("runtime.zip").is_file():
         raise ValueError("找不到内置桥运行包或 Blender Python")
     folder = Path(tempfile.mkdtemp(prefix="mmdtools-bridge-"))
+    step='准备独立桥任务'
+    request={'rate':rate,'model':str(model_path),'motion':str(motion)}
     try:
         sig = fingerprint(root)
         pos = scene.frame_current
@@ -192,19 +208,21 @@ def begin(context, root, source, options):
                                      previous_end=settings.previous_end if start==settings.origin else -1,
                                      previous_tail=settings.previous_tail))
             bpy.data.libraries.write(str(folder / "scene.blend"), {scene}, path_remap="ABSOLUTE")
+        request["prefer_compat"] = _prefer_compat
+        request['allow_preload'] = True
         (folder / "request.json").write_text(json.dumps(request), "utf-8")
-        with (folder / "worker.log").open("wb") as log:
-            proc = subprocess.Popen([str(python), "-I", "-X", "utf8", str(worker), str(folder)], cwd=folder,
-                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                    creationflags=subprocess.CREATE_NO_WINDOW)
-        active = dict(process=proc, folder=folder, root=root, objects=objects, scene=scene,
+        step='启动后台 Python'
+        proc = _standby.start(python,worker,folder,request)
+        diag.clear('bridge')
+        active = dict(started_at=time.monotonic(),diagnostic_options=diag.options(request),process=proc, folder=folder, root=root, objects=objects, scene=scene,
                       layer=context.view_layer, window=context.window, obj=context.view_layer.objects.active,
                       before=sig, start=start, fps=(scene.render.fps, scene.render.fps_base),
                       options=options, source=source, tail=settings.tail, cancel=False)
         message = "正在准备后台 MMD"
         if not bpy.app.timers.is_registered(poll):
             bpy.app.timers.register(poll, first_interval=.3)
-    except Exception:
+    except Exception as exc:
+        diag.record(step,exc,job={'folder':folder},options=request)
         shutil.rmtree(folder, ignore_errors=True)
         raise
 
@@ -240,7 +258,7 @@ def apply_result(job, path):
 
 
 def poll():
-    global active, message, last_output, last_cache
+    global active, message, last_output, last_cache, _prefer_compat
     job = active
     if not job:
         return None
@@ -248,19 +266,41 @@ def poll():
         state = json.loads((job["folder"] / "state.json").read_text("utf-8"))
     except (OSError, ValueError):
         state = {}
+    if not isinstance(state,dict):state={}
     if job["process"].poll() is None:
-        message = "正在取消" if job["cancel"] else state.get("message", message)
-        redraw()
-        return .35
+        previous_message=message
+        now=time.monotonic()
+        if job["cancel"]:
+            if now-job.setdefault("cancel_time",now)>6 and not job.get("stopping"):
+                job["stopping"]=True
+                job["process"].terminate()
+            message="正在取消"
+        else:
+            phase=state.get("message","等待后台进程")
+            if job.get("phase")!=phase:
+                job["phase"],job["phase_start"]=phase,now
+            if (not state or state.get("startup")) and now-job["phase_start"]>65 and not job.get("stopping"):
+                job["stopping"]=True
+                job["process"].terminate()
+                job["startup_error"]="后台 MMD 启动超时，请重试"
+            message=job.get("startup_error") or phase
+        if message!=previous_message:redraw()
+        return .25
+    step='后台启动超时' if job.get('startup_error') else '后台 MMD 烘焙'
     try:
         if job["cancel"]:
             message = "已取消烘焙"
         elif state.get("done") and state.get("output"):
+            if not state.get("reused"):
+                _prefer_compat = state.get("prefer_compat") is True
+            step='回导烘焙动作'
             path = Path(state["output"])
             last_output = str(path)
             job["root"].mmd_bridge_bake.last_output = str(path)
             if state.get("file_bake"):
                 last_cache[bool(job["source"])] = state["file_bake"]
+            if not state.get("reused") and job["process"].returncode == 0:
+                _standby.prepare_next(job["process"], job["folder"])
             apply_result(job, path)
             settings = job["root"].mmd_bridge_bake
             if job["source"]:
@@ -268,15 +308,18 @@ def poll():
             settings.origin = job["start"] + (job["options"].get("margin", 0) if job["start"] in {0, 1} else 0)
             settings.previous_end, settings.previous_tail = state["end"], job["tail"]
             message = "已烘焙并导入：" + path.name
+            diag.clear('bridge')
+            if job["process"].returncode:
+                diag.record('关闭后台 MMD','后台清理异常退出',job=job,state=state)
         else:
-            raise ValueError(state.get("message", "后台 MMD 意外退出"))
+            raise ValueError(job.get("startup_error") or state.get("message", "后台 MMD 意外退出"))
     except Exception as exc:
         message = str(exc)
+        if not job['cancel']:
+            diag.record(step,exc,job=job,state=state)
         print("MMD 桥:", message)
-        logfile = job["folder"] / "worker.log"
-        if logfile.exists():
-            print(logfile.read_text("utf-8", errors="replace")[-4000:])
     finally:
+        _standby.finished(job['process'],job['folder'],not job['cancel'] and job['process'].returncode == 0 and bool(state.get('done')))
         shutil.rmtree(job["folder"], ignore_errors=True)
         active = None
         redraw()
@@ -290,6 +333,7 @@ def cancel():
 
 
 def abandon(*_):
+    _standby.close()
     global active, last_cache, message, last_output
     if active:
         folder = active["folder"]

@@ -5,7 +5,7 @@ from threading import Event, Thread
 import tomllib
 
 import bpy
-from . import jobs, update_service
+from . import jobs, update_service, diagnostics as diag
 
 VERSION = tomllib.loads(Path(__file__).with_name("blender_manifest.toml").read_text("utf-8"))["version"]
 _pending = None
@@ -28,14 +28,20 @@ def start():
         _message = "请在 Blender 偏好设置的「系统」中允许在线访问"
         redraw()
         return
-    directory = Path(bpy.utils.extension_path_user(__package__, path="updates", create=True))
+    try:
+        directory = Path(bpy.utils.extension_path_user(__package__, path="updates", create=True))
+    except Exception as exc:
+        diag.record('准备更新目录',exc,group='update')
+        _message = '无法创建更新目录，请检查权限'
+        redraw()
+        return
     results, cancelled = SimpleQueue(), Event()
     def worker():
         try:
-            result = update_service.check_and_download(VERSION, directory, cancelled)
+            result = update_service.check_and_download(VERSION.split("+", 1)[0], directory, cancelled)
             results.put((result, ""))
         except Exception as exc:
-            results.put((None, str(exc)))
+            results.put((None, exc))
     _pending = results, cancelled
     _message = "正在检查 GitHub，有新版将自动下载…"
     Thread(target=worker, name="MMD Bridge update", daemon=True).start()
@@ -53,8 +59,10 @@ def poll():
         return 0.3
     _pending = None
     if error:
-        _message = error
+        _message = str(error)
+        diag.record('检查或下载更新',error,group='update')
     else:
+        diag.clear('update')
         _ready = ready
         _message = f"v{ready[0]} 已下载并通过校验" if ready else f"当前 v{VERSION} 已是最新版"
     redraw()
@@ -79,6 +87,7 @@ def install():
         if "FINISHED" not in result:
             raise RuntimeError("Blender 扩展管理器未完成安装")
     except Exception as exc:
+        diag.record('安装插件更新',exc,group='update')
         _message = f"安装失败：{exc}"
         redraw()
     return None
@@ -130,6 +139,7 @@ class MMD_BRIDGE_Preferences(bpy.types.AddonPreferences):
     )
 
     def draw(self, context):
+        diag.draw(self.layout,preferences=True)
         draw(self.layout)
         self.layout.prop(self, "automatic")
 
