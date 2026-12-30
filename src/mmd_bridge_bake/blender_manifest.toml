@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "mmd_bridge_bake"
-version = "1.1.1"
+version = "1.1.2"
 name = "MMD 桥物理烘焙"
 tagline = "使用 MMD 9.32 烘焙角色物理，并用上游 MMD Tools 导入 VMD"
 maintainer = "rintrint/晓光忆时"

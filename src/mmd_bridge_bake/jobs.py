@@ -99,7 +99,12 @@ def fingerprint(root):
             modes = array("i", [0]) * len(curve.keyframe_points)
             curve.keyframe_points.foreach_get("interpolation", modes)
             digest.update(modes)
-    for owner in rig_owners(root):
+    from .core.vmd.bridge_snapshot import static_ik_off
+    owners = rig_owners(root)
+    static_off = static_ik_off(owners[1])
+    if static_off:
+        add(('static-ik-off-v1', static_off))
+    for owner in owners:
         add(owner.as_pointer())
         ad = owner.animation_data
         if ad:

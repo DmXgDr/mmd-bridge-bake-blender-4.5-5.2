@@ -6,7 +6,7 @@
 
 **支持 Windows 64 位 · Blender 4.5 / 5.2 · 已测试上游 MMD Tools 4.5.14。**
 
-[下载插件 ZIP（v1.1.1）](https://github.com/DmXgDr/mmd-bridge-bake-blender-4.5-5.2/raw/refs/tags/v1.1.1/downloads/mmd_bridge_bake-1.1.1.zip)
+[下载插件 ZIP（v1.1.2）](https://github.com/DmXgDr/mmd-bridge-bake-blender-4.5-5.2/raw/refs/tags/v1.1.2/downloads/mmd_bridge_bake-1.1.2.zip)
 
 ## 安装
 
@@ -22,6 +22,8 @@
 ## 工程里已有的动作
 
 选角色根空物体或骨架，在 **N 面板 → MMD → 内置 MMD 桥 · 角色物理** 点击 **一键使用内置MMD桥烘焙物理**。插件会把当前动作送进桥中，手改的关键帧和移动过的 NLA 条带也会一起计算。
+
+动捕动作需要关 IK？先普通导入动作，不勾「导入时用桥烘焙物理」。关掉需要的 IK，再点一键烘焙。没有关键帧的开关不用再打键，已有关键帧的仍按原动画切换。
 
 第一次给旧工程烘焙，在「烘焙设置」里选一下原来的 PMX 或 PMD，并填入当初导入模型的缩放。结果优先保存到原动作文件夹，侧栏可以打开结果目录。
 
@@ -46,6 +48,8 @@
 在 **N 面板 → MMD → 内置 MMD 桥 · 角色物理** 点「检查更新」。发现新版会自动下载，通过校验后点「安装已下载的更新」即可。插件偏好设置里可以开启「启动 Blender 时检查并下载新版」。
 
 ## 更新日志
+
+**v1.1.2**　第一次烘焙更快，手动关闭 IK 不用再打键。烘焙后的 VMD 会保留模型中途消失和重新出现的关键帧。[查看完整更新日志](https://github.com/DmXgDr/mmd-bridge-bake-blender-4.5-5.2/blob/main/CHANGELOG.md)
 
 **v1.1.1**　连续烘焙会提前载入模型，优化了首次启动和 30 帧物理稳定性。出错时可以直接导出日志。[查看完整更新日志](https://github.com/DmXgDr/mmd-bridge-bake-blender-4.5-5.2/blob/main/CHANGELOG.md)
 

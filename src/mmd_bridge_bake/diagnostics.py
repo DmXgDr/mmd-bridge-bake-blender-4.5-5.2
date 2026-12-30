@@ -11,7 +11,7 @@ import tempfile
 import time
 
 PRODUCT = 'MMD 桥独立扩展'
-RELEASE = '1.1.1'
+RELEASE = '1.1.2'
 PREFIX = 'MMD-Bridge'
 OP = 'mmd_bridge.export_error_log'
 _text = ''

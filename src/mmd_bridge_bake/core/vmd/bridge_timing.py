@@ -1,5 +1,6 @@
 """Binary character-track timing shared by Blender and the standalone worker."""
 import struct
+import hashlib
 import math
 import sys
 from array import array
@@ -7,6 +8,14 @@ from bisect import bisect_left
 from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
+
+
+def motion_hash(data=b'', expected=''):
+    # Blender's bundled Python can be slow at SHA-256 on large baked VMDs.
+    # Read existing 64-character SHA-256 cache filenames as before.
+    if len(expected) == 64:
+        return hashlib.sha256(data)
+    return hashlib.blake2b(data, digest_size=16)
 
 
 def output_sample_rate(setting, convert_to_60fps):
@@ -326,6 +335,38 @@ def _merged_property(tick, events):
     return struct.pack('<IBI', tick, visibility, len(switches)) + b''.join(switches.values())
 
 
+def restore_display(authored, captured, source_rate, output_rate):
+    """The user's display keys and the bridge's baked IK share *one* VMD track."""
+    if not authored:
+        return captured
+    if source_rate not in (30, 60) or output_rate not in (30, 60):
+        raise ValueError('不支持的模型表示帧率')
+    # Same-rate keys, including deliberately repeated values, keep their ticks.
+    # Downsampling a step takes effect at the first representable output time.
+    display = {}
+    for rec in sorted(authored, key=_property_frame):
+        frame = _property_frame(rec)
+        display[(frame * output_rate + source_rate - 1) // source_rate] = rec[4]
+    baked = {}
+    for rec in captured:  # IK updates at the same tick may mention different names.
+        baked.setdefault(_property_frame(rec), []).append(rec)
+    ticks = display.keys() | baked.keys()
+    if min(ticks) > 0 and display[min(display)] == 0:
+        ticks.add(0)  # Do not extrapolate the first OFF key backwards.
+    visible, switches = 1, {}
+    result = []
+    for tick in sorted(ticks):
+        visible = display.get(tick, visible)
+        for rec in baked.get(tick, ()):
+            for raw in records(rec[9:], 21):
+                switch = bytes(raw)
+                switches[switch[:20].partition(b'\0')[0]] = switch
+        # MMD readers expect a consistent IK table. Never re-enable a solver
+        # from the source VMD on already baked bones.
+        result.append(struct.pack('<IBI', tick, visible, len(switches)) + b''.join(switches.values()))
+    return result
+
+
 def native_input(data, source_rate):
     blocks, props = split_character(memoryview(data) if source_rate == 30 else data)
     bone, morph = blocks[:2]
@@ -335,13 +376,22 @@ def native_input(data, source_rate):
         # MMD must receive only the character tracks of a mixed file.
         data = b''.join((data[:50], counted(bone, 111), counted(morph, 23), bytes(12),
                          struct.pack('<I', len(props)), *props))
-    # QuickVMD can write a default display key even for a model with no IK.
-    # Feeding that otherwise empty track back to MMD 9.32 can break motion loading.
-    if (bone or morph) and props == [struct.pack('<IBI', 0, 1, 0)]:
-        if source_rate == 30:
-            offset = 50 + 5 * 4 + len(bone) + len(morph)
-            return data[:offset] + bytes(4) + data[offset + 4 + len(props[0]):]
-        props = []
+    # MMD 9.32 can crash loading display-only records with zero IK entries,
+    # not just a neutral frame zero. Display is restored from the untouched
+    # source on publication; the simulator only needs the real IK switches.
+    if any(len(rec) == 9 for rec in props):
+        last_show = max(_property_frame(rec) for rec in props)
+        props = [bytes(rec[:4]) + bytes((1,)) + bytes(rec[5:]) for rec in props if len(rec) > 9]
+        if last_show > max((_property_frame(rec) for rec in props), default=0):
+            # Deleting the display track must not shorten physics or its tail.
+            last_morph = max((t for t, in struct.iter_unpack('<15xI4x', morph)), default=0)
+            if last_show > last_morph:
+                idx, (last_bone,) = max(enumerate(struct.iter_unpack('<15xI92x', bone)), key=lambda pair: pair[1])
+                if last_show > last_bone:
+                    held = bytes(bone[idx*111:(idx+1)*111])
+                    bone = b''.join((bone, _key_at(held, 15, last_show)))
+        data = b''.join((data[:50], counted(bone, 111), counted(morph, 23), bytes(12),
+                         struct.pack('<I', len(props)), *props))
     if source_rate == 30:
         return data if len(data) > 54+len(bone) else data + bytes(20)
     bone = half_rate_bones(bone)
@@ -420,32 +470,79 @@ def with_preroll(data, frames, approach=None):
     return b''.join((result, bytes(12), struct.pack('<I', len(switches)), *switches))
 
 
-def trimmed_tracks(baked, cutoff):
+# Same digest as the optional math helper used by Blender. The worker
+# receives bytes only, not Blender objects or user-provided library paths.
+DENSE_DIGEST = "2152672333557ac3648066873dbe3b575b91960767bb8a80ca19bcdde9d9454b"
+
+def _sorted_prefix(baked, block, cutoff, trim):
+    """Return the same ordered boundary keys as the general VMD walker."""
+    import ctypes as ct
+    count = len(block)//111
+    if not 32768 <= count <= 16000000 or type(baked) is not bytes or not 0 < cutoff <= 0xffffffff:
+        return None
+    # The split_character header and bounds have already been checked.
+    # Binary search only sizes the scratch buffer; the kernel checks every
+    # tick against the proposed split, including duplicate/out-of-order keys.
+    lo, hi = 0, count
+    while lo < hi:
+        i = (lo+hi)//2
+        if struct.unpack_from('<I',block,i*111+15)[0] < cutoff:
+            lo = i+1
+        else:
+            hi = i
+    if lo == 0 or lo == count:
+        return None
+    bones = bytearray((count-lo)*111)
+    edges = (ct.c_uint32 * (32768*2))()
+    try:
+        total = trim(baked, len(baked), cutoff, lo, (ct.c_char * len(bones)).from_buffer(bones), len(bones), edges, len(edges))
+    except (ct.ArgumentError, TypeError, OSError, ValueError):
+        return None
+    if not 0 < total <= 32768:
+        return None
+    before, after = {}, {}
+    for i in range(total):
+        left, right = edges[2*i], edges[2*i+1]
+        if not (left < lo <= right <= count):
+            return None
+        name, tick = struct.unpack_from('<15sI',block,left*111)
+        before[name] = tick, left*111
+        if right < count:
+            stop = struct.unpack_from('<I',block,right*111+15)[0]
+            after[name] = stop, right*111, (right-lo)*111
+    return bones, before, after
+
+
+def trimmed_tracks(baked, cutoff, *, trim=None):
     """Return track blocks trimmed in bridge sample units, preserving pose and IK."""
     blocks, props = split_character(memoryview(baked))
     if not cutoff:
         return blocks, props
-    before, after = {}, {}
-    bones = bytearray()
     block = blocks[0]
-    shifted_ticks = array('I')
-    run_start = 0
-    for index, (name, tick) in enumerate(struct.iter_unpack('<15sI92x', block)):
-        if tick < cutoff:
-            offset = index * 111
-            if run_start < offset:
-                bones.extend(block[run_start:offset])
-            run_start = offset + 111
-            if name not in before or tick > before[name][0]:
-                before[name] = tick, offset
-        else:
-            if name not in after or tick < after[name][0]:
-                after[name] = tick, index * 111, len(shifted_ticks) * 111
-            shifted_ticks.append(tick - cutoff)
-    bones.extend(block[run_start:])
-    # Copy entire record runs and update only their four timestamp bytes. A
-    # dense native recording can contain over a million 111-byte records.
-    _write_ticks(bones, 111, shifted_ticks)
+    compact = _sorted_prefix(baked, block, cutoff, trim) if trim else None
+    if compact is not None:
+        bones, before, after = compact
+    else:
+        before, after = {}, {}
+        bones = bytearray()
+        shifted_ticks = array('I')
+        run_start = 0
+        for index, (name, tick) in enumerate(struct.iter_unpack('<15sI92x', block)):
+            if tick < cutoff:
+                offset = index * 111
+                if run_start < offset:
+                    bones.extend(block[run_start:offset])
+                run_start = offset + 111
+                if name not in before or tick > before[name][0]:
+                    before[name] = tick, offset
+            else:
+                if name not in after or tick < after[name][0]:
+                    after[name] = tick, index * 111, len(shifted_ticks) * 111
+                shifted_ticks.append(tick - cutoff)
+        bones.extend(block[run_start:])
+        # Copy entire record runs and update only their four timestamp bytes. A
+        # dense native recording can contain over a million 111-byte records.
+        _write_ticks(bones, 111, shifted_ticks)
     for name, (tick, prev_offset) in before.items():
         if name not in after:
             previous = bytes(block[prev_offset:prev_offset + 111])

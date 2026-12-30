@@ -29,6 +29,8 @@ def channels(owner, *, bounds_only=False):
     def collect(action, slot, timeline, strip_bounds=None):
         if action:
             for curve in compat.curves(action, slot):
+                if not (curve.keyframe_points or curve.sampled_points or curve.modifiers):
+                    continue
                 if not curve.mute and not (curve.group and curve.group.mute):
                     channel = result[curve.data_path]
                     if bounds_only and strip_bounds is not None:
@@ -90,6 +92,23 @@ def compact(weights, protected):
     return result
 
 
+def static_ik_off(arm, paths=None):
+    """Only unanimated IK targets. Scrubbing a keyed switch is not an edit."""
+    if not arm or not arm.pose:
+        return ()
+    targets = {constraint.subtarget for owner in arm.pose.bones
+               for constraint in owner.constraints
+               if constraint.type == 'IK' and constraint.target == arm and constraint.subtarget}
+    off = [p for name in targets if (p := arm.pose.bones.get(name)) is not None
+           and not getattr(p, 'is_mmd_shadow_bone', False)
+           and not getattr(p, 'mmd_ik_toggle', True)]
+    if not off:
+        return ()
+    if paths is None:
+        paths = channels(arm, bounds_only=True)
+    return tuple(sorted(p.name for p in off if p.path_from_id('mmd_ik_toggle') not in paths))
+
+
 def export(context, root, path, origin, rate, scale, action_fps=None):
     rig = compat.model(root)
     BoneConverter = compat.module("core.vmd.importer").BoneConverter
@@ -102,6 +121,7 @@ def export(context, root, path, origin, rate, scale, action_fps=None):
     root_paths = channels(root, bounds_only=True)
     bone_tracks = _PackedBoneAnimation()
     bones, ik, shapes = [], [], []
+    static_off = static_ik_off(arm, arm_paths)
     ends = [t for paths in (arm_paths, root_paths) for times in paths.values() for t in times]
     for bone in arm.pose.bones:
         if getattr(bone, "is_mmd_shadow_bone", False):
@@ -110,7 +130,7 @@ def export(context, root, path, origin, rate, scale, action_fps=None):
         if any(bone.path_from_id(p) in arm_paths for p in ('location','rotation_euler','rotation_quaternion','rotation_axis_angle')):
             track = bone_tracks.setdefault(name, bytearray())
             bones.append((bone, _toShiftJisBytes(name), track, BoneConverter(bone, 1/scale, invert=True)))
-        if bone.path_from_id('mmd_ik_toggle') in arm_paths:
+        if bone.path_from_id('mmd_ik_toggle') in arm_paths or bone.name in static_off:
             ik.append((bone, name))
     meshes = list(rig.meshes())
     controller = rig.morph_slider.placeholder(binded=True)

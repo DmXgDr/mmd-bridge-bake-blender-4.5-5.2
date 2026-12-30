@@ -21,6 +21,28 @@ class Standby:
             if proc.poll() is not None:
                 shutil.rmtree(root, ignore_errors=True)
 
+    def preview(self, python, model):
+        """Single-use initial PMX load, only during an opted-in VMD import.
+        No motion file is opened here. A real request still hashes both models.
+        No input polling on Blender's main thread and no process after pipe EOF.
+        """
+        if self.slot:
+            return None
+        root=None
+        try:
+            worker=Path(__file__).with_name('worker.py')
+            if not python.is_file() or not model.is_file() or not worker.with_name('runtime.zip').is_file():
+                return None
+            root=Path(tempfile.mkdtemp(prefix='mmdtools-next-'))
+            cmd=[str(python),'-I','-B','-X','utf8',str(worker),'--first',str(root),str(os.getpid()),str(model)]
+            proc=subprocess.Popen(cmd,cwd=worker.parent,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.STDOUT,bufsize=0,creationflags=subprocess.CREATE_NO_WINDOW)
+            self.slot=proc,root,time.monotonic()
+            return proc
+        except (OSError,ValueError,subprocess.SubprocessError):
+            if root:shutil.rmtree(root,ignore_errors=True)
+            return None
+
     @staticmethod
     def _likely_hit(request):
         # Scheduling hint only. Never authorize publication here. The worker
@@ -48,6 +70,9 @@ class Standby:
         slot = self.slot
         # Do not wait for a model preloader to finish just to copy a cached VMD.
         # If the hint is wrong the independent worker performs a real cold bake.
+        if slot and self._likely_hit(request) and '--first' in slot[0].args:
+            self.close()
+            slot=None
         if slot and not self._likely_hit(request):
             proc, root, started = slot
             address = str(folder).encode('utf-8') + b'\n'
